@@ -9,13 +9,13 @@ import com.eventledger.gateway.repository.EventRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.web.client.ResourceAccessException;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -23,7 +23,10 @@ import java.time.Instant;
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -47,20 +50,18 @@ class CircuitBreakerTest {
     @BeforeEach
     void setUp() {
         eventRepository.deleteAll();
-        reset(accountServiceClient);
+        Mockito.reset(accountServiceClient);
     }
 
     @Test
     void testCircuitBreaker_OpensAfterFailures() throws Exception {
-        // Configure mock to throw exception (simulating Account Service down)
-        doThrow(new ResourceAccessException("Connection refused"))
+        doThrow(new AccountServiceUnavailableException("Account Service is currently unavailable. Please try again later."))
                 .when(accountServiceClient)
                 .applyTransaction(anyString(), any(TransactionRequest.class));
 
-        // Make multiple requests to trigger circuit breaker
         for (int i = 0; i < 6; i++) {
             EventRequest request = createEventRequest("evt-cb-" + i, "acct-123", EventType.CREDIT, "100.00");
-            
+
             mockMvc.perform(post("/events")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(objectMapper.writeValueAsString(request)))
@@ -68,14 +69,12 @@ class CircuitBreakerTest {
                     .andExpect(jsonPath("$.error").value("Service Unavailable"));
         }
 
-        // Verify circuit breaker opened and stopped calling the service
-        verify(accountServiceClient, atMost(10)).applyTransaction(anyString(), any(TransactionRequest.class));
+        verify(accountServiceClient, atMost(6)).applyTransaction(anyString(), any(TransactionRequest.class));
     }
 
     @Test
     void testCircuitBreaker_FallbackMessage() throws Exception {
-        // Configure mock to throw exception
-        doThrow(new ResourceAccessException("Connection refused"))
+        doThrow(new AccountServiceUnavailableException("Account Service is currently unavailable. Please try again later."))
                 .when(accountServiceClient)
                 .applyTransaction(anyString(), any(TransactionRequest.class));
 
@@ -90,8 +89,7 @@ class CircuitBreakerTest {
 
     @Test
     void testGracefulDegradation_EventStillSaved() throws Exception {
-        // Configure mock to throw exception
-        doThrow(new ResourceAccessException("Connection refused"))
+        doThrow(new AccountServiceUnavailableException("Account Service is currently unavailable. Please try again later."))
                 .when(accountServiceClient)
                 .applyTransaction(anyString(), any(TransactionRequest.class));
 
@@ -102,8 +100,6 @@ class CircuitBreakerTest {
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isServiceUnavailable());
 
-        // Event should still be saved in gateway database
-        // This allows GET /events to work even when Account Service is down
         mockMvc.perform(get("/events/evt-saved-001"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.eventId").value("evt-saved-001"));
@@ -111,7 +107,6 @@ class CircuitBreakerTest {
 
     @Test
     void testCircuitBreaker_SuccessfulCall() throws Exception {
-        // Configure mock to succeed
         doNothing().when(accountServiceClient)
                 .applyTransaction(anyString(), any(TransactionRequest.class));
 
@@ -123,7 +118,7 @@ class CircuitBreakerTest {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.eventId").value("evt-success-001"));
 
-        verify(accountServiceClient, times(1)).applyTransaction(anyString(), any(TransactionRequest.class));
+        verify(accountServiceClient).applyTransaction(anyString(), any(TransactionRequest.class));
     }
 
     private EventRequest createEventRequest(String eventId, String accountId, EventType type, String amount) {

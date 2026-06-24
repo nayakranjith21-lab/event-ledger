@@ -25,15 +25,11 @@ public class EventController {
     @RateLimiter(name = "eventApi")
     public ResponseEntity<EventResponse> createEvent(@Valid @RequestBody EventRequest request) {
         log.info("Received POST /events request for eventId: {}", request.getEventId());
-        
+
+        boolean alreadyExists = eventService.eventExists(request.getEventId());
         EventResponse response = eventService.createEvent(request);
-        
-        // Return 200 OK for duplicate events (idempotency), 201 Created for new events
-        HttpStatus status = response.getCreatedAt() != null && 
-                           response.getEventTimestamp().isBefore(response.getCreatedAt()) 
-                           ? HttpStatus.CREATED 
-                           : HttpStatus.OK;
-        
+        HttpStatus status = alreadyExists ? HttpStatus.OK : HttpStatus.CREATED;
+
         return ResponseEntity.status(status).body(response);
     }
     

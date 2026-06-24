@@ -1,15 +1,18 @@
 package com.eventledger.gateway;
 
+import com.eventledger.gateway.client.AccountServiceClient;
 import com.eventledger.gateway.dto.EventRequest;
-import com.eventledger.gateway.dto.EventResponse;
+import com.eventledger.gateway.dto.TransactionRequest;
 import com.eventledger.gateway.model.EventType;
 import com.eventledger.gateway.repository.EventRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -19,9 +22,13 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 
-import static org.hamcrest.Matchers.*;
-import static org.junit.jupiter.api.Assertions.*;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.hamcrest.Matchers.hasSize;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doNothing;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest
@@ -37,9 +44,14 @@ class EventGatewayIntegrationTest {
     @Autowired
     private EventRepository eventRepository;
 
+    @MockBean
+    private AccountServiceClient accountServiceClient;
+
     @BeforeEach
     void setUp() {
         eventRepository.deleteAll();
+        Mockito.reset(accountServiceClient);
+        doNothing().when(accountServiceClient).applyTransaction(anyString(), any(TransactionRequest.class));
     }
 
     @Test
@@ -60,20 +72,17 @@ class EventGatewayIntegrationTest {
     void testCreateEvent_Idempotency() throws Exception {
         EventRequest request = createEventRequest("evt-002", "acct-123", EventType.CREDIT, "100.00");
 
-        // First submission - should create
         mockMvc.perform(post("/events")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isCreated());
 
-        // Second submission - should return existing event
         mockMvc.perform(post("/events")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.eventId").value("evt-002"));
 
-        // Verify only one event was created
         assertEquals(1, eventRepository.count());
     }
 
@@ -102,12 +111,11 @@ class EventGatewayIntegrationTest {
     void testGetEventById_Success() throws Exception {
         EventRequest request = createEventRequest("evt-004", "acct-123", EventType.CREDIT, "100.00");
 
-        // Create event first
         mockMvc.perform(post("/events")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(request)));
+                .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isCreated());
 
-        // Retrieve event
         mockMvc.perform(get("/events/evt-004"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.eventId").value("evt-004"))
@@ -122,37 +130,36 @@ class EventGatewayIntegrationTest {
 
     @Test
     void testGetEventsByAccount_OrderedByTimestamp() throws Exception {
-        // Create events with different timestamps (out of order)
         Instant now = Instant.now();
-        
-        EventRequest event1 = createEventRequestWithTimestamp("evt-101", "acct-999", 
+
+        EventRequest event1 = createEventRequestWithTimestamp("evt-101", "acct-999",
                 EventType.CREDIT, "100.00", now.plusSeconds(60));
-        EventRequest event2 = createEventRequestWithTimestamp("evt-102", "acct-999", 
+        EventRequest event2 = createEventRequestWithTimestamp("evt-102", "acct-999",
                 EventType.DEBIT, "50.00", now.plusSeconds(30));
-        EventRequest event3 = createEventRequestWithTimestamp("evt-103", "acct-999", 
+        EventRequest event3 = createEventRequestWithTimestamp("evt-103", "acct-999",
                 EventType.CREDIT, "75.00", now);
 
-        // Submit in random order
         mockMvc.perform(post("/events")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(event1)));
-        
-        mockMvc.perform(post("/events")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(event3)));
-        
-        mockMvc.perform(post("/events")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(event2)));
+                .content(objectMapper.writeValueAsString(event1)))
+                .andExpect(status().isCreated());
 
-        // Retrieve events - should be ordered by eventTimestamp
-        MvcResult result = mockMvc.perform(get("/events?account=acct-999"))
+        mockMvc.perform(post("/events")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(event3)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/events")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(event2)))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/events?account=acct-999"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(3)))
                 .andExpect(jsonPath("$[0].eventId").value("evt-103"))
                 .andExpect(jsonPath("$[1].eventId").value("evt-102"))
-                .andExpect(jsonPath("$[2].eventId").value("evt-101"))
-                .andReturn();
+                .andExpect(jsonPath("$[2].eventId").value("evt-101"));
     }
 
     @Test
@@ -179,16 +186,16 @@ class EventGatewayIntegrationTest {
         assertEquals("test-trace-123", traceId);
     }
 
-    private EventRequest createEventRequest(String eventId, String accountId, 
-                                           EventType type, String amount) {
+    private EventRequest createEventRequest(String eventId, String accountId,
+                                            EventType type, String amount) {
         return createEventRequestWithTimestamp(eventId, accountId, type, amount, Instant.now());
     }
 
-    private EventRequest createEventRequestWithTimestamp(String eventId, String accountId, 
-                                                        EventType type, String amount, Instant timestamp) {
+    private EventRequest createEventRequestWithTimestamp(String eventId, String accountId,
+                                                         EventType type, String amount, Instant timestamp) {
         Map<String, Object> metadata = new HashMap<>();
         metadata.put("source", "test");
-        
+
         return EventRequest.builder()
                 .eventId(eventId)
                 .accountId(accountId)

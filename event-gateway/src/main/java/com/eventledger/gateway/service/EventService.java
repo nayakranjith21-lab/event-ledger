@@ -49,6 +49,10 @@ public class EventService {
                 .register(meterRegistry);
     }
     
+    public boolean eventExists(String eventId) {
+        return eventRepository.findByEventId(eventId).isPresent();
+    }
+
     public EventResponse createEvent(EventRequest request) {
         MDC.put("eventId", request.getEventId());
         MDC.put("accountId", request.getAccountId());
